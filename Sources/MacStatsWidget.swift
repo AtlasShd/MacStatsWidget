@@ -80,11 +80,30 @@ enum Threshold {
         if gb >= 1.5 { return .elevated }
         return .normal
     }
+
+    static func fan(_ pct: Double?) -> HealthLevel {
+        guard let pct else { return .normal }
+        if pct >= 85 { return .critical }
+        if pct >= 60 { return .elevated }
+        return .normal
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // MARK: - Data Model
 // ═══════════════════════════════════════════════════════════════════════════════
+
+struct FanInfo: Equatable {
+    let id: Int
+    let rpm: Double
+    let minRPM: Double
+    let maxRPM: Double
+
+    var percentOfMax: Double {
+        guard maxRPM > 0 else { return 0 }
+        return (rpm / maxRPM * 100.0).clamped(0, 100)
+    }
+}
 
 struct SystemMetrics: Equatable {
     var chipName: String = "Apple Silicon"
@@ -115,6 +134,12 @@ struct SystemMetrics: Equatable {
     var netRxRate: Double = 0      // MB/s
     var netTxRate: Double = 0      // MB/s
 
+    var fans: [FanInfo] = []
+
+    var peakFanPercent: Double? {
+        fans.map(\.percentOfMax).max()
+    }
+
     var overallHealth: HealthLevel {
         [
             Threshold.load(cpuUsage),
@@ -125,7 +150,8 @@ struct SystemMetrics: Equatable {
             Threshold.ssdTemp(nandTemp),
             Threshold.batteryTemp(batteryTemp),
             Threshold.batteryLevel(batteryLevel, charging: isCharging),
-            Threshold.swap(swapUsedGB)
+            Threshold.swap(swapUsedGB),
+            Threshold.fan(peakFanPercent)
         ].max() ?? .normal
     }
 }
@@ -225,6 +251,153 @@ private final class IOHIDBridge {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
+// MARK: - AppleSMC Bridge (Fan Telemetry)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+private final class SMCBridge {
+    private struct KeyInfo {
+        let dataSize: UInt32
+        let dataType: String
+    }
+
+    private struct FanSlot {
+        let id: Int
+        let key: String
+        let info: KeyInfo
+        let minRPM: Double
+        let maxRPM: Double
+    }
+
+    // AppleSMC's SMCKeyData_t is 80 bytes with C alignment (keyInfo at 28, result at 40, data8 at 42, bytes at 48).
+    private static let structSize = 80
+    private static let selectorHandleYPCEvent: UInt32 = 2
+    private static let cmdReadKey: UInt8 = 5
+    private static let cmdGetKeyInfo: UInt8 = 9
+
+    private let conn: io_connect_t
+    private var fanSlots: [FanSlot] = []
+
+    init?() {
+        let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
+        guard svc != 0 else { return nil }
+        defer { IOObjectRelease(svc) }
+
+        var c: io_connect_t = 0
+        guard IOServiceOpen(svc, mach_task_self_, 0, &c) == KERN_SUCCESS, c != 0 else { return nil }
+        conn = c
+
+        let fanCount = Int((readValue("FNum") ?? 0).rounded())
+        guard fanCount > 0 else {
+            IOServiceClose(conn)
+            return nil
+        }
+
+        for i in 0..<min(fanCount, 8) {
+            let actualKey = "F\(i)Ac"
+            guard let info = readKeyInfo(actualKey) else { continue }
+            let minRPM = readValue("F\(i)Mn") ?? 0
+            let maxRPM = readValue("F\(i)Mx") ?? 0
+            fanSlots.append(FanSlot(id: i, key: actualKey, info: info, minRPM: minRPM, maxRPM: maxRPM))
+        }
+
+        if fanSlots.isEmpty {
+            IOServiceClose(conn)
+            return nil
+        }
+    }
+
+    deinit {
+        IOServiceClose(conn)
+    }
+
+    func readFans() -> [FanInfo] {
+        fanSlots.compactMap { slot in
+            guard let rpm = readValue(slot.key, info: slot.info),
+                  rpm >= 0, rpm < 20_000 else { return nil }
+            return FanInfo(id: slot.id, rpm: rpm, minRPM: slot.minRPM, maxRPM: slot.maxRPM)
+        }
+    }
+
+    private func readKeyInfo(_ key: String) -> KeyInfo? {
+        var inp = [UInt8](repeating: 0, count: Self.structSize)
+        var out = [UInt8](repeating: 0, count: Self.structSize)
+        Self.storeU32LE(&inp, offset: 0, Self.fourCC(key))
+        inp[42] = Self.cmdGetKeyInfo
+
+        var outSize = Self.structSize
+        guard IOConnectCallStructMethod(conn, Self.selectorHandleYPCEvent, &inp, Self.structSize, &out, &outSize) == KERN_SUCCESS,
+              out[40] == 0 else { return nil }
+
+        let size = Self.loadU32LE(out, offset: 28)
+        let type = Self.fromFourCC(Self.loadU32LE(out, offset: 32))
+        guard size > 0, size <= 32 else { return nil }
+        return KeyInfo(dataSize: size, dataType: type)
+    }
+
+    private func readValue(_ key: String, info knownInfo: KeyInfo? = nil) -> Double? {
+        guard let info = knownInfo ?? readKeyInfo(key) else { return nil }
+        var inp = [UInt8](repeating: 0, count: Self.structSize)
+        var out = [UInt8](repeating: 0, count: Self.structSize)
+        Self.storeU32LE(&inp, offset: 0, Self.fourCC(key))
+        Self.storeU32LE(&inp, offset: 28, info.dataSize)
+        inp[42] = Self.cmdReadKey
+
+        var outSize = Self.structSize
+        guard IOConnectCallStructMethod(conn, Self.selectorHandleYPCEvent, &inp, Self.structSize, &out, &outSize) == KERN_SUCCESS,
+              out[40] == 0 else { return nil }
+
+        let end = 48 + Int(info.dataSize)
+        guard end <= out.count else { return nil }
+        return Self.decode(Array(out[48..<end]), dataType: info.dataType)
+    }
+
+    private static func decode(_ raw: [UInt8], dataType: String) -> Double? {
+        let val: Double
+        switch dataType {
+        case "flt " where raw.count == 4:
+            val = Double(Float(bitPattern: loadU32LE(raw, offset: 0)))
+        case "fpe2" where raw.count == 2:
+            val = Double((UInt16(raw[0]) << 8) | UInt16(raw[1])) / 4.0
+        case "ui8 " where raw.count >= 1:
+            val = Double(raw[0])
+        case "ui16" where raw.count >= 2:
+            val = Double((UInt16(raw[0]) << 8) | UInt16(raw[1]))
+        case "ui32" where raw.count >= 4:
+            val = Double(loadU32LE(raw, offset: 0))
+        default:
+            return nil
+        }
+        return val.isFinite ? val : nil
+    }
+
+    private static func fourCC(_ s: String) -> UInt32 {
+        s.utf8.reduce(0) { ($0 << 8) | UInt32($1) }
+    }
+
+    private static func fromFourCC(_ v: UInt32) -> String {
+        let bytes: [UInt8] = [
+            UInt8((v >> 24) & 0xff), UInt8((v >> 16) & 0xff),
+            UInt8((v >> 8) & 0xff),  UInt8(v & 0xff)
+        ]
+        return String(bytes: bytes, encoding: .ascii) ?? ""
+    }
+
+    private static func storeU32LE(_ buf: inout [UInt8], offset: Int, _ val: UInt32) {
+        buf[offset]     = UInt8(val & 0xff)
+        buf[offset + 1] = UInt8((val >> 8) & 0xff)
+        buf[offset + 2] = UInt8((val >> 16) & 0xff)
+        buf[offset + 3] = UInt8((val >> 24) & 0xff)
+    }
+
+    private static func loadU32LE(_ buf: [UInt8], offset: Int) -> UInt32 {
+        UInt32(buf[offset])
+            | (UInt32(buf[offset + 1]) << 8)
+            | (UInt32(buf[offset + 2]) << 16)
+            | (UInt32(buf[offset + 3]) << 24)
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
 // MARK: - Telemetry Monitor
 // ═══════════════════════════════════════════════════════════════════════════════
 
@@ -233,6 +406,7 @@ final class TelemetryMonitor: ObservableObject {
     @Published private(set) var metrics = SystemMetrics()
 
     private let hidBridge = IOHIDBridge()
+    private let smcBridge = SMCBridge()
     private let pageSize: UInt64 = TelemetryMonitor.readPageSize()
     private var pollTask: Task<Void, Never>?
     private var powerObserver: NSObjectProtocol?
@@ -349,6 +523,8 @@ final class TelemetryMonitor: ObservableObject {
         m.batteryLevel = bat.level
         m.isCharging = bat.charging
         m.powerSource = bat.source
+
+        m.fans = smcBridge?.readFans() ?? []
 
         let (dr, dw) = Self.readDiskIO()
         if validDelta {
@@ -558,6 +734,43 @@ struct VibrancyBackground: NSViewRepresentable {
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
 }
 
+struct StatusPill: View {
+    let text: String
+    let health: HealthLevel
+    var muted: Bool = false
+    let tooltip: String
+
+    var body: some View {
+        HStack(spacing: 3) {
+            if muted {
+                Circle()
+                    .strokeBorder(Color.secondary.opacity(0.6), lineWidth: 1)
+                    .frame(width: 5, height: 5)
+            } else if health.needsAttention {
+                Image(systemName: health == .critical ? "flame.fill" : "exclamationmark.triangle.fill")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundColor(health.color)
+            } else {
+                Circle()
+                    .fill(health.color)
+                    .frame(width: 5, height: 5)
+            }
+            Text(text)
+                .font(.system(size: 10.5, weight: health.needsAttention ? .bold : .medium).monospacedDigit())
+                .foregroundColor(muted ? .secondary : health.tempTextColor)
+        }
+        .padding(.horizontal, 5)
+        .padding(.vertical, 1.5)
+        .background(
+            muted
+                ? Color.primary.opacity(0.05)
+                : (health.needsAttention ? health.color.opacity(0.16) : Color.primary.opacity(0.06))
+        )
+        .clipShape(Capsule())
+        .help(tooltip)
+    }
+}
+
 struct TempTag: View {
     let temp: Double?
     let health: HealthLevel
@@ -565,25 +778,7 @@ struct TempTag: View {
 
     var body: some View {
         if let t = temp {
-            HStack(spacing: 3) {
-                if health.needsAttention {
-                    Image(systemName: health == .critical ? "flame.fill" : "exclamationmark.triangle.fill")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundColor(health.color)
-                } else {
-                    Circle()
-                        .fill(health.color)
-                        .frame(width: 5, height: 5)
-                }
-                Text(String(format: "%.0f°C", t))
-                    .font(.system(size: 10.5, weight: health.needsAttention ? .bold : .medium).monospacedDigit())
-                    .foregroundColor(health.tempTextColor)
-            }
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1.5)
-            .background(health.needsAttention ? health.color.opacity(0.16) : Color.primary.opacity(0.06))
-            .clipShape(Capsule())
-            .help(tooltip)
+            StatusPill(text: String(format: "%.0f°C", t), health: health, tooltip: tooltip)
         }
     }
 }
@@ -599,15 +794,22 @@ struct SubsystemBar: View {
     let tempTooltip: String
     let barTooltip: String
     let animate: Bool
+    var statusText: String? = nil
+    var statusMuted: Bool = false
+    var segmented: Bool = false
+
+    private static let segmentCount = 20
 
     var body: some View {
         let barColor = max(loadHealth, tempHealth).color
+        let clampedPct = pct.clamped(0, 100)
+        let litSegments = clampedPct <= 0 ? 0 : max(1, Int((clampedPct / 100.0 * Double(Self.segmentCount)).rounded()))
 
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
                 Image(systemName: icon)
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(barColor)
+                    .foregroundColor(statusMuted ? .secondary : barColor)
                     .frame(width: 14)
 
                 Text(title)
@@ -623,25 +825,43 @@ struct SubsystemBar: View {
 
                 Spacer(minLength: 4)
 
-                TempTag(temp: temp, health: tempHealth, tooltip: tempTooltip)
+                if let statusText {
+                    StatusPill(text: statusText, health: loadHealth, muted: statusMuted, tooltip: tempTooltip)
+                } else {
+                    TempTag(temp: temp, health: tempHealth, tooltip: tempTooltip)
+                }
 
                 Text(String(format: "%.0f%%", pct))
                     .font(.system(size: 12, weight: .bold).monospacedDigit())
-                    .foregroundColor(loadHealth.needsAttention ? loadHealth.color : .primary)
+                    .foregroundColor(statusMuted ? .secondary : (loadHealth.needsAttention ? loadHealth.color : .primary))
                     .frame(minWidth: 30, alignment: .trailing)
             }
 
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.primary.opacity(0.09))
-                    Capsule()
-                        .fill(barColor.gradient)
-                        .frame(width: max(4, geo.size.width * (pct / 100.0).clamped(0, 1)))
-                        .animation(animate ? .easeOut(duration: 0.35) : nil, value: pct)
+            if segmented {
+                HStack(spacing: 2) {
+                    ForEach(0..<Self.segmentCount, id: \.self) { idx in
+                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                            .fill(idx < litSegments
+                                ? AnyShapeStyle(barColor.gradient)
+                                : AnyShapeStyle(Color.primary.opacity(0.09)))
+                            .animation(animate ? .easeOut(duration: 0.25) : nil, value: litSegments)
+                    }
                 }
+                .frame(height: 5)
+                .help(barTooltip)
+            } else {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.primary.opacity(0.09))
+                        Capsule()
+                            .fill(barColor.gradient)
+                            .frame(width: max(4, geo.size.width * (clampedPct / 100.0)))
+                            .animation(animate ? .easeOut(duration: 0.35) : nil, value: pct)
+                    }
+                }
+                .frame(height: 5)
+                .help(barTooltip)
             }
-            .frame(height: 5)
-            .help(barTooltip)
         }
     }
 }
@@ -694,6 +914,14 @@ struct WidgetBody: View {
         if mbps < 0.001 { return "0 KB/s" }
         if mbps < 1.0   { return String(format: "%.0f KB/s", mbps * 1024) }
         return String(format: "%.1f MB/s", mbps)
+    }
+
+    private func fanStatus(rpm: Double, pct: Double) -> (text: String, muted: Bool) {
+        if rpm < 50  { return ("Off", true) }
+        if pct >= 85 { return ("Max", false) }
+        if pct >= 60 { return ("High", false) }
+        if pct >= 30 { return ("Active", false) }
+        return ("Quiet", false)
     }
 
     var body: some View {
@@ -777,6 +1005,38 @@ struct WidgetBody: View {
                 barTooltip: "Memory pressure — Normal: <75% · High: 75–89% · Full: 90%+ (Swap: \(String(format: "%.2f", m.swapUsedGB)) GB)",
                 animate: !m.isLowPowerMode
             )
+
+            if !m.fans.isEmpty {
+                let peakFan = m.fans.max(by: { $0.percentOfMax < $1.percentOfMax })!
+                let fanPct = peakFan.percentOfMax
+                let fanHealth = Threshold.fan(fanPct)
+                let state = fanStatus(rpm: peakFan.rpm, pct: fanPct)
+                let fanSubtitle: String = m.fans.count > 1
+                    ? m.fans.map { String(format: "%.0f", $0.rpm) }.joined(separator: " · ") + " RPM"
+                    : String(format: "%.0f RPM", peakFan.rpm)
+                let fanTooltip = m.fans.map {
+                    let range = $0.maxRPM > 0 ? String(format: " (%.0f–%.0f RPM)", $0.minRPM, $0.maxRPM) : ""
+                    return m.fans.count > 1
+                        ? String(format: "Fan %d: %.0f RPM%@", $0.id + 1, $0.rpm, range)
+                        : String(format: "Fan: %.0f RPM%@", $0.rpm, range)
+                }.joined(separator: "\n") + String(format: "\n%.0f%% of max", fanPct)
+
+                SubsystemBar(
+                    icon: state.muted ? "fanblades" : "fanblades.fill",
+                    title: m.fans.count > 1 ? "Fans" : "Fan",
+                    subtitle: fanSubtitle,
+                    pct: fanPct,
+                    loadHealth: fanHealth,
+                    temp: nil,
+                    tempHealth: .normal,
+                    tempTooltip: "Fan speed — Off: 0 RPM · Quiet: <30% · Active: 30–59% · High: 60–84% · Max: 85%+",
+                    barTooltip: fanTooltip,
+                    animate: !m.isLowPowerMode,
+                    statusText: state.text,
+                    statusMuted: state.muted,
+                    segmented: true
+                )
+            }
 
             Divider().opacity(0.18)
 

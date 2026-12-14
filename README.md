@@ -22,6 +22,7 @@ A lightweight, native macOS desktop hardware monitor for **Apple Silicon**, writ
 | **CPU** | Total utilization (`%`), P/E core topology, core temperature (`°C`) | `host_processor_info` + `IOHIDEventSystemClient` |
 | **GPU** | Device utilization (`%`), allocated VRAM (`MB`), GPU die temp (`°C`) | `IOAccelerator` + `IOHIDEventSystemClient` |
 | **Memory** | Active + Wired + Compressed (`GB` & `%`), Swap usage (`GB`) | `host_statistics64` + `vm.swapusage` |
+| **Fan** | Active fan speed (`RPM` & `%` of max; hidden on fanless Macs) | `AppleSMC` (`IOServiceOpen`) |
 | **Storage** | Read / Write throughput (`MB/s`), SSD NAND temperature (`°C`) | `IOBlockStorageDriver` + `IOHIDEventSystemClient` |
 | **Network** | Download / Upload throughput (`KB/s` / `MB/s`) on physical interfaces | `getifaddrs` (`if_data`) |
 | **Battery** | Charge (`%`), power source (`AC` / `Battery` / `Charging`), battery temp (`°C`) | `IOPowerSources` + `IOHIDEventSystemClient` |
@@ -36,6 +37,7 @@ A lightweight, native macOS desktop hardware monitor for **Apple Silicon**, writ
 | **SSD Temperature** | `< 63°C` | `63–72°C` | `≥ 73°C` |
 | **Battery Temperature** | `< 38°C` | `38–44°C` | `≥ 45°C` |
 | **Swap Usage** | `< 1.5 GB` | `1.5–3.9 GB` | `≥ 4.0 GB` |
+| **Fan Speed** | `< 60%` | `60–84%` | `≥ 85%` |
 
 ## Quick Start
 
